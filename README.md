@@ -10,7 +10,7 @@ A drop-in replacement for ComfyUI's built-in "Nano Banana Pro (Google Gemini Ima
 
 ### 1. Gemini Image Generate (Direct API)
 
-Direct image generation with 3 model tiers and real cost transparency.
+Direct image generation with 4 model tiers and real cost transparency.
 
 | Input | Type | Description |
 |-------|------|-------------|
@@ -139,7 +139,7 @@ Video generation and conversational video editing with Google's Gemini Omni mode
 | Input | Type | Description |
 |-------|------|-------------|
 | `prompt` | STRING | Describe the scene, dialogue and sound. State the duration (3-10s) in the prompt |
-| `model` | COMBO | Gemini Omni Flash (preview) |
+| `model` | COMBO | Gemini Omni 1.2 Flash (`gemini-omni-1.2-flash`; legacy `gemini-omni-flash-preview` auto-aliases) |
 | `aspect_ratio` | COMBO | 16:9 or 9:16 |
 | `seed` | INT | Re-run trigger only, output is non-deterministic |
 | `images` | IMAGE (optional) | Up to 14 batched reference images (subjects, style, first frame) |
@@ -190,13 +190,36 @@ ComfyUI's built-in Gemini Video Omni node bills through the credit system at $0.
 
 ---
 
+### 5. Gemini Style Transfer & Gemini Style Transfer Settings
+
+One-step visual style transfer into 23 master photographer visual languages (77 variants in `data/styles/`). Image goes in; a reimagined photograph in the chosen photographer's visual language comes out.
+
+| Input | Type | Description |
+|-------|------|-------------|
+| `image` | IMAGE | Source image to transform |
+| `style` | COMBO | Photographer and variant (`Photographer / Variant`) |
+| `intensity` | COMBO | `subtle`, `moderate`, `full`, or `extreme` |
+| `model` | COMBO | Same 4 Gemini image model tiers as Gemini Image Generate |
+| `seed` | INT | Seed for reproducibility (int32; ignored by Nano Banana 2.1) |
+| `aspect_ratio` | COMBO | Output aspect ratio (`auto` preserves source proportions) |
+| `resolution` | COMBO | 512, 1K, 2K, or 4K |
+| `direction` | STRING (optional) | Extra creative direction |
+| `api_key` | STRING (optional) | Google AI API key |
+| `timeout_sec` | INT (optional) | HTTP timeout, default 120s |
+
+**Outputs:** `image` (IMAGE), `cost_info` (STRING), `cache_key` (STRING)
+
+**Gemini Style Transfer Settings** is a zero-cost companion node that emits `(style, intensity)` as wildcards so a single dropdown drives both `Gemini Style Transfer` and a Hash Vault `any_input_N` slot without cache desync.
+
+---
+
 ## API key setup
 
-Provide your Google AI API key via one of these methods (checked in order):
+Provide your Google AI API key via one of these methods (resolved in this priority order):
 
-1. **Key file**: create a `gemini_api_key.txt` file in your ComfyUI root directory (recommended)
+1. **Direct input**: paste into the `api_key` field on the node (highest priority, overrides global config; not recommended for shared workflows because it is saved in workflow JSON)
 2. **Environment variable**: set `GEMINI_API_KEY` in your system environment
-3. **Direct input**: paste into the `api_key` field on the node (not recommended, it's visible in workflow JSON)
+3. **Key file (recommended)**: create a `gemini_api_key.txt` file in your ComfyUI root directory
 
 Get an API key at [Google AI Studio](https://aistudio.google.com/apikey). Billing must be enabled for image generation.
 

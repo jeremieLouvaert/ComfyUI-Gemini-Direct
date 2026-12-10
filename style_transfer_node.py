@@ -8,6 +8,7 @@ Option B: Direct one-step transformation. Image in → styled image out.
 import os
 import io
 import time
+import hashlib
 import numpy as np
 
 import torch
@@ -78,20 +79,24 @@ _load_styles()
 # ---------------------------------------------------------------------------
 
 MODELS = [
-    "gemini-3-pro-image-preview",
+    "gemini-3-pro-image",
     "gemini-nano-banana-2.1",
     "gemini-3.1-flash-image",
     "gemini-2.5-flash-image",
+    "gemini-3-pro-image-preview",      # legacy name, routed to gemini-3-pro-image
     "gemini-3.1-flash-image-preview",  # legacy name, routed to gemini-3.1-flash-image
 ]
 
 # Retired-name aliases: kept in MODELS so saved workflows still validate, but the
-# request goes to the stable ID (AI Studio lists Nano Banana 2 as stable, 2026-11-08).
-MODEL_ALIASES = {"gemini-3.1-flash-image-preview": "gemini-3.1-flash-image"}
+# request goes to the stable ID.
+MODEL_ALIASES = {
+    "gemini-3-pro-image-preview": "gemini-3-pro-image",
+    "gemini-3.1-flash-image-preview": "gemini-3.1-flash-image",
+}
 
 
 MODEL_RESOLUTIONS = {
-    "gemini-3-pro-image-preview": ["1K", "2K", "4K"],
+    "gemini-3-pro-image": ["1K", "2K", "4K"],
     "gemini-nano-banana-2.1": ["1K", "2K", "4K"],
     "gemini-3.1-flash-image": ["512", "1K", "2K", "4K"],
     "gemini-2.5-flash-image": ["1K"],
@@ -102,7 +107,7 @@ COST_TABLE = {
     "gemini-nano-banana-2.1": {
         "1K": 0.0336, "2K": 0.0504, "4K": 0.113,
     },
-    "gemini-3-pro-image-preview": {
+    "gemini-3-pro-image": {
         "1K": 0.134, "2K": 0.134, "4K": 0.240,
     },
     "gemini-3.1-flash-image": {
@@ -162,12 +167,14 @@ def _resolve_api_key(api_key_input=""):
     if env_key:
         return env_key
     if folder_paths:
-        root = os.path.dirname(folder_paths.get_output_directory())
+        root = getattr(folder_paths, "base_path", None) or os.path.dirname(
+            folder_paths.get_output_directory()
+        )
     else:
         root = os.path.dirname(__file__)
     key_file = os.path.join(root, "gemini_api_key.txt")
     if os.path.exists(key_file):
-        with open(key_file, "r") as f:
+        with open(key_file, "r", encoding="utf-8") as f:
             file_key = f.read().strip()
         if file_key:
             return file_key
@@ -192,7 +199,9 @@ def _get_client(api_key, timeout_sec=120):
 def _tensor_to_pil(tensor):
     if len(tensor.shape) == 4:
         tensor = tensor[0]
-    arr = (tensor.cpu().numpy() * 255).clip(0, 255).astype(np.uint8)
+    arr = (tensor.detach().cpu().numpy() * 255).clip(0, 255).astype(np.uint8)
+    if arr.ndim == 3 and arr.shape[-1] > 3:
+        arr = arr[..., :3]
     return Image.fromarray(arr, "RGB")
 
 
@@ -216,9 +225,15 @@ def _get_output_dir():
 def _save_image(image_bytes, prefix="style_transfer"):
     out_dir = os.path.join(_get_output_dir(), "gemini_direct")
     os.makedirs(out_dir, exist_ok=True)
-    timestamp = time.strftime("%Y%m%d_%H%M%S")
-    filename = f"{prefix}_{timestamp}.png"
+    now = time.time()
+    timestamp = time.strftime("%Y%m%d_%H%M%S", time.localtime(now))
+    ms = int((now % 1) * 1000)
+    filename = f"{prefix}_{timestamp}_{ms:03d}.png"
     filepath = os.path.join(out_dir, filename)
+    counter = 1
+    while os.path.exists(filepath):
+        filepath = os.path.join(out_dir, f"{prefix}_{timestamp}_{ms:03d}_{counter}.png")
+        counter += 1
     pil = Image.open(io.BytesIO(image_bytes)).convert("RGB")
     pil.save(filepath, "PNG")
     return filepath
@@ -268,6 +283,7 @@ class GeminiStyleTransfer:
                     "default": MODELS[0],
                     "tooltip": (
                         "Pro = best quality ($0.13-0.24) | "
+                        "NB 2.1 = newest Flash ($0.03-0.11, no seed) | "
                         "3.1 Flash = balanced ($0.05-0.15) | "
                         "2.5 Flash = cheapest ($0.04, 1K only)"
                     ),
@@ -275,8 +291,8 @@ class GeminiStyleTransfer:
                 "seed": ("INT", {
                     "default": 0,
                     "min": 0,
-                    "max": 0xFFFFFFFFFFFFFFFF,
-                    "tooltip": "Seed for reproducibility",
+                    "max": 2147483647,
+                    "tooltip": "Seed for reproducibility (int32). Nano Banana 2.1 ignores it (re-run trigger only).",
                 }),
                 "aspect_ratio": (ASPECT_RATIOS, {
                     "default": "auto",
@@ -328,8 +344,6 @@ class GeminiStyleTransfer:
         style_name, variant_key = STYLE_LOOKUP[style]
         style_entry = STYLE_REGISTRY[style_name]
 
-        # Build cache key
-        cache_key = f"style_transfer|{style}|{intensity}|{model}|{seed}|{aspect_ratio}|{resolution}|{direction}"
         model = MODEL_ALIASES.get(model, model)
 
         # Get the system prompt for this variant
@@ -342,8 +356,9 @@ class GeminiStyleTransfer:
         if intensity_mod:
             system_prompt += f"\n\nINTENSITY LEVEL -- {intensity.upper()}:\n{intensity_mod}"
 
-        # Resolve resolution
+        # Resolve resolution & clamp seed to signed int32
         actual_resolution = _resolve_resolution(model, resolution)
+        api_seed = int(seed) % 2147483647 if seed else 0
 
         # Build image config
         image_config_kwargs = {"image_size": actual_resolution}
@@ -354,12 +369,19 @@ class GeminiStyleTransfer:
             response_modalities=["IMAGE"],
             image_config=types.ImageConfig(**image_config_kwargs),
             system_instruction=system_prompt,
-            seed=None if model in NO_SEED_MODELS else seed,
+            seed=None if model in NO_SEED_MODELS else api_seed,
         )
 
         # Build content: source image + transformation instruction
         pil_img = _tensor_to_pil(image)
         img_bytes = _pil_to_bytes(pil_img)
+        src_sig = hashlib.sha256(img_bytes).hexdigest()[:16]
+
+        # Build deterministic cache key (resolved model + source image digest)
+        cache_key = (
+            f"style_transfer|{style}|{intensity}|{model}|{api_seed}|"
+            f"{aspect_ratio}|{actual_resolution}|{src_sig}|{direction}"
+        )
 
         contents = [
             types.Part.from_bytes(data=img_bytes, mime_type="image/png"),
@@ -384,30 +406,45 @@ class GeminiStyleTransfer:
 
         # Call API
         start_time = time.time()
-        response = client.models.generate_content(
-            model=model,
-            contents=contents,
-            config=gen_config,
-        )
+        try:
+            response = client.models.generate_content(
+                model=model,
+                contents=contents,
+                config=gen_config,
+            )
+        except Exception as e:
+            raise RuntimeError(f"[Style Transfer] API error ({model}): {e}") from e
         elapsed = time.time() - start_time
 
-        # Extract image
+        # Extract final (non-thought) image safely
         image_data = None
-        if response.candidates:
-            for part in response.candidates[0].content.parts:
-                if part.inline_data and part.inline_data.data:
-                    image_data = part.inline_data.data
-                    break
+        fallback_image = None
+        error_text_parts = []
+        finish_reason = None
+        candidates = getattr(response, "candidates", None) or []
+        if candidates:
+            cand = candidates[0]
+            finish_reason = getattr(cand, "finish_reason", None)
+            content = getattr(cand, "content", None)
+            parts = getattr(content, "parts", None) or []
+            for part in parts:
+                is_thought = bool(getattr(part, "thought", False))
+                inline = getattr(part, "inline_data", None)
+                if inline and getattr(inline, "data", None):
+                    if is_thought:
+                        fallback_image = inline.data
+                    else:
+                        image_data = inline.data
+                if getattr(part, "text", None) and not is_thought:
+                    error_text_parts.append(part.text)
+        if image_data is None:
+            image_data = fallback_image
 
         if image_data is None:
-            # Extract any text for error reporting
-            error_text = ""
-            if response.candidates:
-                for part in response.candidates[0].content.parts:
-                    if part.text:
-                        error_text += part.text
+            error_text = "\n".join(error_text_parts)
+            reason_note = f" (finish_reason={finish_reason})" if finish_reason else ""
             raise RuntimeError(
-                f"[Style Transfer] No image generated. Model said: {error_text}\n"
+                f"[Style Transfer] No image generated{reason_note}. Model said: {error_text}\n"
                 "Try a different seed or adjust creative direction."
             )
 

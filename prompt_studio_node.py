@@ -53,9 +53,23 @@ _load_prompt_styles()
 
 TEXT_MODELS = [
     "gemini-3-flash-preview",
-    "gemini-3-pro-image-preview",
-    "gemini-2.5-flash-image",
+    "gemini-2.5-flash",
+    "gemini-2.5-pro",
+    "gemini-3-pro-image-preview",  # legacy workflow alias -> gemini-2.5-pro
+    "gemini-2.5-flash-image",      # legacy workflow alias -> gemini-2.5-flash
 ]
+
+TEXT_MODEL_ALIASES = {
+    "gemini-3-pro-image-preview": "gemini-2.5-pro",
+    "gemini-2.5-flash-image": "gemini-2.5-flash",
+}
+
+# USD per 1M tokens (input, output)
+TEXT_PRICING_PER_1M = {
+    "gemini-3-flash-preview": (0.50, 3.00),
+    "gemini-2.5-flash": (0.30, 2.50),
+    "gemini-2.5-pro": (1.25, 10.00),
+}
 
 MODES = ["Expand", "Refine", "Edit"]
 
@@ -199,12 +213,14 @@ def _resolve_api_key(api_key_input=""):
     if env_key:
         return env_key
     if folder_paths:
-        root = os.path.dirname(folder_paths.get_output_directory())
+        root = getattr(folder_paths, "base_path", None) or os.path.dirname(
+            folder_paths.get_output_directory()
+        )
     else:
         root = os.path.dirname(__file__)
     key_file = os.path.join(root, "gemini_api_key.txt")
     if os.path.exists(key_file):
-        with open(key_file, "r") as f:
+        with open(key_file, "r", encoding="utf-8") as f:
             file_key = f.read().strip()
         if file_key:
             return file_key
@@ -229,7 +245,9 @@ def _get_client(api_key, timeout_sec=120):
 def _tensor_to_pil(tensor):
     if len(tensor.shape) == 4:
         tensor = tensor[0]
-    arr = (tensor.cpu().numpy() * 255).clip(0, 255).astype(np.uint8)
+    arr = (tensor.detach().cpu().numpy() * 255).clip(0, 255).astype(np.uint8)
+    if arr.ndim == 3 and arr.shape[-1] > 3:
+        arr = arr[..., :3]
     return Image.fromarray(arr, "RGB")
 
 
@@ -416,37 +434,52 @@ class PromptStudio:
             )
 
         # Call Gemini text API
+        model = TEXT_MODEL_ALIASES.get(model, model)
         style_tag = f" | Style: {style}" if style != "None" else ""
         print(f"[Prompt Studio] {mode} mode | {model}{style_tag}")
         start_time = time.time()
 
-        response = client.models.generate_content(
-            model=model,
-            contents=contents,
-            config=types.GenerateContentConfig(
-                system_instruction=system_prompt,
-                response_modalities=["TEXT"],
-            ),
-        )
+        try:
+            response = client.models.generate_content(
+                model=model,
+                contents=contents,
+                config=types.GenerateContentConfig(
+                    system_instruction=system_prompt,
+                    response_modalities=["TEXT"],
+                ),
+            )
+        except Exception as e:
+            raise RuntimeError(f"[Prompt Studio] API error ({model}): {e}") from e
         elapsed = time.time() - start_time
 
-        # Extract text
-        enhanced = ""
-        if response.candidates:
-            for part in response.candidates[0].content.parts:
-                if part.text:
-                    enhanced += part.text
+        # Extract text safely (skip thought parts and handle safety blocks)
+        enhanced_parts = []
+        finish_reason = None
+        candidates = getattr(response, "candidates", None) or []
+        if candidates:
+            cand = candidates[0]
+            finish_reason = getattr(cand, "finish_reason", None)
+            content = getattr(cand, "content", None)
+            parts = getattr(content, "parts", None) or []
+            for part in parts:
+                if getattr(part, "text", None) and not getattr(part, "thought", False):
+                    enhanced_parts.append(part.text)
+        enhanced = "".join(enhanced_parts)
 
         if not enhanced.strip():
-            raise RuntimeError("[Prompt Studio] No response from model. Try rephrasing your brief.")
+            reason_note = f" (finish_reason={finish_reason})" if finish_reason else ""
+            raise RuntimeError(
+                f"[Prompt Studio] No response from model{reason_note}. Try rephrasing your brief."
+            )
 
-        # Build analysis
+        # Build analysis with per-model pricing
         token_info = ""
         if hasattr(response, 'usage_metadata') and response.usage_metadata:
             meta = response.usage_metadata
             in_tok = getattr(meta, 'prompt_token_count', 0) or 0
             out_tok = getattr(meta, 'candidates_token_count', 0) or 0
-            est_cost = (in_tok * 0.10 + out_tok * 0.40) / 1_000_000
+            in_rate, out_rate = TEXT_PRICING_PER_1M.get(model, (0.50, 3.00))
+            est_cost = (in_tok * in_rate + out_tok * out_rate) / 1_000_000
             token_info = f"Tokens: {in_tok} in / {out_tok} out | Est. ${est_cost:.6f}"
 
         input_len = len(previous_prompt) if mode == "Edit" else len(brief)

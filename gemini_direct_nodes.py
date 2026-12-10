@@ -13,6 +13,7 @@ Drop-in replacement for the built-in "Nano Banana Pro" node with:
 import os
 import io
 import time
+import hashlib
 import numpy as np
 
 import torch
@@ -35,33 +36,37 @@ except ImportError:
 # ---------------------------------------------------------------------------
 
 MODELS = [
-    "gemini-3-pro-image-preview",
+    "gemini-3-pro-image",
     "gemini-nano-banana-2.1",
     "gemini-3.1-flash-image",
     "gemini-2.5-flash-image",
+    "gemini-3-pro-image-preview",      # legacy name, routed to gemini-3-pro-image
     "gemini-3.1-flash-image-preview",  # legacy name, routed to gemini-3.1-flash-image
 ]
 
 # Retired-name aliases: kept in MODELS so saved workflows still validate, but the
-# request goes to the stable ID (AI Studio lists Nano Banana 2 as stable, 2026-11-08).
-MODEL_ALIASES = {"gemini-3.1-flash-image-preview": "gemini-3.1-flash-image"}
+# request goes to the stable ID.
+MODEL_ALIASES = {
+    "gemini-3-pro-image-preview": "gemini-3-pro-image",
+    "gemini-3.1-flash-image-preview": "gemini-3.1-flash-image",
+}
 
 
 # Resolutions each model supports
 MODEL_RESOLUTIONS = {
-    "gemini-3-pro-image-preview": ["1K", "2K", "4K"],
+    "gemini-3-pro-image": ["1K", "2K", "4K"],
     "gemini-nano-banana-2.1": ["1K", "2K", "4K"],
     "gemini-3.1-flash-image": ["512", "1K", "2K", "4K"],
     "gemini-2.5-flash-image": ["1K"],
 }
 
-# Estimated USD cost per image (based on output token counts × per-model rates)
+# Estimated USD cost per image (based on output token counts x per-model rates)
 COST_TABLE = {
     # Nano Banana 2.1: aistudio.google.com/docs/pricing, standard tier, checked 2026-11-08
     "gemini-nano-banana-2.1": {
         "1K": 0.0336, "2K": 0.0504, "4K": 0.113,
     },
-    "gemini-3-pro-image-preview": {
+    "gemini-3-pro-image": {
         "1K": 0.134, "2K": 0.134, "4K": 0.240,
     },
     "gemini-3.1-flash-image": {
@@ -110,12 +115,14 @@ def _resolve_api_key(api_key_input=""):
         return env_key
 
     if folder_paths:
-        root = os.path.dirname(folder_paths.get_output_directory())
+        root = getattr(folder_paths, "base_path", None) or os.path.dirname(
+            folder_paths.get_output_directory()
+        )
     else:
         root = os.path.dirname(__file__)
     key_file = os.path.join(root, "gemini_api_key.txt")
     if os.path.exists(key_file):
-        with open(key_file, "r") as f:
+        with open(key_file, "r", encoding="utf-8") as f:
             file_key = f.read().strip()
         if file_key:
             return file_key
@@ -140,7 +147,11 @@ def _get_client(api_key, timeout_sec=120):
 
 def _tensor_to_pil(tensor):
     """Convert single image tensor (H,W,C float32 0-1) to PIL."""
-    arr = (tensor.cpu().numpy() * 255).clip(0, 255).astype(np.uint8)
+    if len(tensor.shape) == 4:
+        tensor = tensor[0]
+    arr = (tensor.detach().cpu().numpy() * 255).clip(0, 255).astype(np.uint8)
+    if arr.ndim == 3 and arr.shape[-1] > 3:
+        arr = arr[..., :3]
     return Image.fromarray(arr, "RGB")
 
 
@@ -157,16 +168,30 @@ def _pil_to_bytes(pil_img, fmt="PNG"):
 
 
 def _extract_image_and_text(response):
-    """Extract image bytes and text from Gemini response."""
+    """Extract final (non-thought) image bytes, text, and finish_reason from Gemini response."""
     image_data = None
+    fallback_image = None
     text_parts = []
-    if response.candidates:
-        for part in response.candidates[0].content.parts:
-            if part.inline_data and part.inline_data.data:
-                image_data = part.inline_data.data
-            if part.text:
+    finish_reason = None
+    candidates = getattr(response, "candidates", None) or []
+    if candidates:
+        cand = candidates[0]
+        finish_reason = getattr(cand, "finish_reason", None)
+        content = getattr(cand, "content", None)
+        parts = getattr(content, "parts", None) or []
+        for part in parts:
+            is_thought = bool(getattr(part, "thought", False))
+            inline = getattr(part, "inline_data", None)
+            if inline and getattr(inline, "data", None):
+                if is_thought:
+                    fallback_image = inline.data
+                else:
+                    image_data = inline.data
+            if getattr(part, "text", None) and not is_thought:
                 text_parts.append(part.text)
-    return image_data, "\n".join(text_parts)
+    if image_data is None:
+        image_data = fallback_image
+    return image_data, "\n".join(text_parts), finish_reason
 
 
 def _get_output_dir():
@@ -176,12 +201,18 @@ def _get_output_dir():
 
 
 def _save_image(image_bytes, prefix="gemini_direct"):
-    """Save to ComfyUI output dir, return path."""
+    """Save to ComfyUI output dir with collision-safe timestamp, return path."""
     out_dir = os.path.join(_get_output_dir(), "gemini_direct")
     os.makedirs(out_dir, exist_ok=True)
-    timestamp = time.strftime("%Y%m%d_%H%M%S")
-    filename = f"{prefix}_{timestamp}.png"
+    now = time.time()
+    timestamp = time.strftime("%Y%m%d_%H%M%S", time.localtime(now))
+    ms = int((now % 1) * 1000)
+    filename = f"{prefix}_{timestamp}_{ms:03d}.png"
     filepath = os.path.join(out_dir, filename)
+    counter = 1
+    while os.path.exists(filepath):
+        filepath = os.path.join(out_dir, f"{prefix}_{timestamp}_{ms:03d}_{counter}.png")
+        counter += 1
     pil = Image.open(io.BytesIO(image_bytes)).convert("RGB")
     pil.save(filepath, "PNG")
     return filepath
@@ -231,8 +262,8 @@ class GeminiImageGenerate:
                 "seed": ("INT", {
                     "default": 0,
                     "min": 0,
-                    "max": 0xFFFFFFFFFFFFFFFF,
-                    "tooltip": "Seed for reproducibility. Nano Banana 2.1 ignores it (re-run trigger only).",
+                    "max": 2147483647,
+                    "tooltip": "Seed for reproducibility (int32). Nano Banana 2.1 ignores it (re-run trigger only).",
                 }),
                 "aspect_ratio": (ASPECT_RATIOS, {
                     "default": "2:3",
@@ -293,12 +324,13 @@ class GeminiImageGenerate:
         resolved_key = _resolve_api_key(api_key)
         client = _get_client(resolved_key, timeout_sec=timeout_sec)
 
-        # Build deterministic cache key from all generation parameters
-        cache_key = f"{model}|{seed}|{aspect_ratio}|{resolution}|{response_modalities}|{prompt}"
         model = MODEL_ALIASES.get(model, model)
 
         # Resolve resolution for this model
         actual_resolution = _resolve_resolution(model, resolution)
+
+        # Clamp seed to signed int32 for Gemini API compatibility (handles legacy 64-bit saved workflows)
+        api_seed = int(seed) % 2147483647 if seed else 0
 
         # Map modalities
         if response_modalities == "IMAGE+TEXT":
@@ -306,7 +338,7 @@ class GeminiImageGenerate:
         else:
             modalities = ["IMAGE"]
 
-        # Build image config — omit aspect_ratio when set to "auto"
+        # Build image config -- omit aspect_ratio when set to "auto"
         image_config_kwargs = {"image_size": actual_resolution}
         if aspect_ratio != "auto":
             image_config_kwargs["aspect_ratio"] = aspect_ratio
@@ -314,20 +346,23 @@ class GeminiImageGenerate:
         gen_config = types.GenerateContentConfig(
             response_modalities=modalities,
             image_config=types.ImageConfig(**image_config_kwargs),
-            seed=None if model in NO_SEED_MODELS else seed,
+            seed=None if model in NO_SEED_MODELS else api_seed,
         )
 
-        if system_prompt and system_prompt.strip():
-            gen_config.system_instruction = system_prompt.strip()
+        sys_clean = system_prompt.strip() if system_prompt and system_prompt.strip() else ""
+        if sys_clean:
+            gen_config.system_instruction = sys_clean
 
         # Build content parts: all reference images + prompt text
         contents = []
+        img_hasher = hashlib.sha256()
 
         if images is not None:
             batch_size = images.shape[0]
             for i in range(batch_size):
                 pil_img = _tensor_to_pil(images[i])
                 img_bytes = _pil_to_bytes(pil_img)
+                img_hasher.update(img_bytes)
                 contents.append(
                     types.Part.from_bytes(data=img_bytes, mime_type="image/png")
                 )
@@ -335,25 +370,37 @@ class GeminiImageGenerate:
 
         contents.append(prompt)
 
+        # Build deterministic cache key from all resolved generation parameters + ref image digest
+        img_sig = img_hasher.hexdigest()[:16] if images is not None else "noimg"
+        sys_sig = hashlib.sha256(sys_clean.encode("utf-8")).hexdigest()[:12] if sys_clean else "nosys"
+        cache_key = (
+            f"{model}|{api_seed}|{aspect_ratio}|{actual_resolution}|"
+            f"{response_modalities}|{img_sig}|{sys_sig}|{prompt}"
+        )
+
         # Estimate cost
         est_cost = _estimate_cost(model, actual_resolution)
         print(f"[Gemini Direct] Generating: {model} @ {actual_resolution} | Est. ${est_cost:.4f}")
 
         # Call API
         start_time = time.time()
-        response = client.models.generate_content(
-            model=model,
-            contents=contents,
-            config=gen_config,
-        )
+        try:
+            response = client.models.generate_content(
+                model=model,
+                contents=contents,
+                config=gen_config,
+            )
+        except Exception as e:
+            raise RuntimeError(f"[Gemini Direct] API error ({model}): {e}") from e
         elapsed = time.time() - start_time
 
         # Extract results
-        image_bytes, response_text = _extract_image_and_text(response)
+        image_bytes, response_text, finish_reason = _extract_image_and_text(response)
 
         if image_bytes is None:
+            reason_note = f" (finish_reason={finish_reason})" if finish_reason else ""
             raise RuntimeError(
-                f"[Gemini Direct] No image generated. Model said: {response_text}\n"
+                f"[Gemini Direct] No image generated{reason_note}. Model said: {response_text}\n"
                 "Try rephrasing your prompt or check content safety filters."
             )
 

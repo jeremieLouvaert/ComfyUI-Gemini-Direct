@@ -15,9 +15,10 @@ import os
 import io
 import time
 import base64
+import hashlib
+from urllib.parse import urlparse
 import numpy as np
 
-import torch
 from PIL import Image
 
 try:
@@ -42,7 +43,14 @@ except ImportError:
 # CONSTANTS
 # ---------------------------------------------------------------------------
 
-VIDEO_MODELS = ["gemini-omni-flash-preview"]
+VIDEO_MODELS = [
+    "gemini-omni-1.2-flash",
+    "gemini-omni-flash-preview",  # legacy name, routed to gemini-omni-1.2-flash
+]
+
+VIDEO_MODEL_ALIASES = {
+    "gemini-omni-flash-preview": "gemini-omni-1.2-flash",
+}
 
 VIDEO_ASPECTS = ["16:9", "9:16"]
 
@@ -69,12 +77,14 @@ def _resolve_api_key(api_key_input=""):
         return env_key
 
     if folder_paths:
-        root = os.path.dirname(folder_paths.get_output_directory())
+        root = getattr(folder_paths, "base_path", None) or os.path.dirname(
+            folder_paths.get_output_directory()
+        )
     else:
         root = os.path.dirname(__file__)
     key_file = os.path.join(root, "gemini_api_key.txt")
     if os.path.exists(key_file):
-        with open(key_file, "r") as f:
+        with open(key_file, "r", encoding="utf-8") as f:
             file_key = f.read().strip()
         if file_key:
             return file_key
@@ -102,7 +112,9 @@ def _tensor_to_pil(tensor):
     (single-image slices from a batch already drop it, but be defensive)."""
     if len(tensor.shape) == 4:
         tensor = tensor[0]
-    arr = (tensor.cpu().numpy() * 255).clip(0, 255).astype(np.uint8)
+    arr = (tensor.detach().cpu().numpy() * 255).clip(0, 255).astype(np.uint8)
+    if arr.ndim == 3 and arr.shape[-1] > 3:
+        arr = arr[..., :3]
     return Image.fromarray(arr, "RGB")
 
 
@@ -123,12 +135,30 @@ def _save_video(video_bytes, prefix="video_omni"):
     the bytes came straight off the wire from Gemini (or the Files API)."""
     out_dir = os.path.join(_get_output_dir(), "gemini_direct")
     os.makedirs(out_dir, exist_ok=True)
-    timestamp = time.strftime("%Y%m%d_%H%M%S")
-    filename = f"{prefix}_{timestamp}.mp4"
+    now = time.time()
+    timestamp = time.strftime("%Y%m%d_%H%M%S", time.localtime(now))
+    ms = int((now % 1) * 1000)
+    filename = f"{prefix}_{timestamp}_{ms:03d}.mp4"
     filepath = os.path.join(out_dir, filename)
+    counter = 1
+    while os.path.exists(filepath):
+        filepath = os.path.join(out_dir, f"{prefix}_{timestamp}_{ms:03d}_{counter}.mp4")
+        counter += 1
     with open(filepath, "wb") as f:
         f.write(video_bytes)
     return filepath
+
+
+def _is_trusted_google_uri(uri):
+    """Allow API key headers only on HTTPS Google API endpoints."""
+    try:
+        parsed = urlparse(uri)
+    except Exception:
+        return False
+    host = (parsed.hostname or "").lower()
+    return parsed.scheme == "https" and (
+        host == "googleapis.com" or host.endswith(".googleapis.com")
+    )
 
 
 def _fetch_video_bytes(client, uri, api_key):
@@ -137,7 +167,7 @@ def _fetch_video_bytes(client, uri, api_key):
     Model-generated outputs live under the Files API (files/...): poll until
     ACTIVE, then use the SDK's authenticated download. If the URI isn't a
     files/ resource (or files.get otherwise chokes on it), fall back to a
-    raw authenticated GET against the URI itself.
+    raw authenticated GET against validated HTTPS *.googleapis.com URIs only.
     """
     try:
         f = client.files.get(name=uri)
@@ -159,8 +189,17 @@ def _fetch_video_bytes(client, uri, api_key):
         raise
     except Exception as e:
         print(f"[Gemini Direct] files.get on '{uri}' failed ({e}), falling back to raw GET")
+        if not _is_trusted_google_uri(uri):
+            raise RuntimeError(
+                f"[Gemini Direct] Refusing to send API key to untrusted video URI: {uri}"
+            ) from e
         import httpx
-        resp = httpx.get(uri, headers={"x-goog-api-key": api_key}, timeout=120.0)
+        resp = httpx.get(
+            uri,
+            headers={"x-goog-api-key": api_key},
+            timeout=120.0,
+            follow_redirects=False,
+        )
         resp.raise_for_status()
         return resp.content
 
@@ -301,27 +340,27 @@ class GeminiVideoOmni:
         resolved_key = _resolve_api_key(api_key)
         client = _get_client(resolved_key, timeout_sec=timeout_sec)
 
-        # Build deterministic cache key from all generation parameters
-        cache_key = (
-            f"video_omni|{model}|{seed}|{aspect_ratio}|{int(store)}|{interaction_id}|"
-            f"{n_images}img|{'vid' if video is not None else 'novid'}|{prompt}"
-        )
+        model = VIDEO_MODEL_ALIASES.get(model, model)
 
         # 2. Build parts -----------------------------------------------------
         parts = []
+        img_hasher = hashlib.sha256()
 
         if images is not None:
             for i in range(n_images):
                 pil_img = _tensor_to_pil(images[i])
                 img_bytes = _pil_to_bytes(pil_img)
+                img_hasher.update(img_bytes)
                 b64_data = base64.b64encode(img_bytes).decode("utf-8")
                 parts.append({"type": "image", "data": b64_data, "mime_type": "image/png"})
             print(f"[Gemini Direct] {n_images} reference image(s) attached")
 
+        vid_sig = "novid"
         if video is not None:
             buf = io.BytesIO()
             video.save_to(buf, format=Types.VideoContainer.MP4, codec=Types.VideoCodec.H264)
             video_bytes = buf.getvalue()
+            vid_sig = hashlib.sha256(video_bytes).hexdigest()[:16]
 
             print(f"[Gemini Direct] Uploading reference video ({len(video_bytes)} bytes)...")
             uploaded = client.files.upload(
@@ -346,6 +385,12 @@ class GeminiVideoOmni:
             # in as a "video" content part (the legacy docs said "document").
             parts.append({"type": "video", "uri": uploaded.uri, "mime_type": "video/mp4"})
             print(f"[Gemini Direct] Reference video ACTIVE: {uploaded.uri}")
+
+        img_sig = img_hasher.hexdigest()[:16] if images is not None else "noimg"
+        cache_key = (
+            f"video_omni|{model}|{seed}|{aspect_ratio}|{int(store)}|{interaction_id}|"
+            f"{n_images}img:{img_sig}|vid:{vid_sig}|{prompt}"
+        )
 
         parts.append({"type": "text", "text": prompt})
 
